@@ -1,25 +1,34 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import struct
 import subprocess
 import tempfile
+import threading
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from config import (
+    DAILY_ACTIVITY_PATH,
     DATA_DIR,
     NOTES_CACHE_PATH,
     NOTES_EXCLUDE_FOLDERS,
     NOTES_INCLUDE_FOLDERS,
     NOTES_READ_MODE,
 )
+
+_sync_lock = threading.Lock()
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_LATIN_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
 
 # Apple CoreData timestamp epoch offset (2001-01-01 00:00:00 UTC)
 _APPLE_EPOCH_OFFSET = 978307200
@@ -35,6 +44,20 @@ EMPHASIS_COLORS: dict[int, str] = {
 }
 
 
+def count_words(text: str) -> int:
+    """Count CJK characters plus Latin/numeric words (matches Chinese note word-count intuition)."""
+    if not text:
+        return 0
+    return len(_CJK_RE.findall(text)) + len(_LATIN_WORD_RE.findall(text))
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_path.replace(path)
+
+
 @dataclass
 class Note:
     id: str
@@ -44,6 +67,7 @@ class Note:
     modified_at: str  # ISO-8601 UTC string
     body: str  # Clean plaintext
     highlights: list[dict[str, str]] = field(default_factory=list)  # [{"color": "粉色", "text": "..."}]
+    bolds: list[str] = field(default_factory=list)  # ["重点加粗句", ...]
 
     @property
     def created_date(self) -> str:
@@ -56,6 +80,18 @@ class Note:
     @property
     def has_highlights(self) -> bool:
         return bool(self.highlights)
+
+    @property
+    def has_bolds(self) -> bool:
+        return bool(self.bolds)
+
+    @property
+    def has_emphasis(self) -> bool:
+        return bool(self.highlights or self.bolds)
+
+    @property
+    def word_count(self) -> int:
+        return count_words(self.body)
 
     def modified_dt(self) -> datetime:
         return _parse_iso(self.modified_at)
@@ -187,13 +223,23 @@ def _classify_rgb_color(color_bytes: bytes) -> str | None:
     return "彩色标记"
 
 
-def decode_notestore_zdata(zdata: bytes) -> tuple[str, list[dict[str, str]]]:
+def _parse_paragraph_style_type(para_bytes: bytes) -> int:
+    """Return Apple Notes ParagraphStyle.style_type (0=Title, 1=Heading, 2=Subheading, -1=Normal)."""
+    for fnum, wtype, val in _parse_proto_fields(para_bytes):
+        if fnum == 1 and wtype == 0:
+            return int(val)
+    return -1
+
+
+def decode_notestore_zdata(zdata: bytes) -> tuple[str, list[dict[str, str]], list[str]]:
     """
-    Decode gzipped NoteStoreProto ZDATA into (plaintext, highlights).
-    Accurately slices AttributeRun.length using UTF-16 code units (matches Apple NSString/Emoji).
+    Decode gzipped NoteStoreProto ZDATA into (plaintext, highlights, bolds).
+    Accurately slices AttributeRun.length using UTF-16 code units (matches Apple NSString/Emoji),
+    extracts iOS 18+/macOS 15+ highlights (field 14 / field 10) and bold text (field 5 fontHints & 1),
+    and merges only truly contiguous runs.
     """
     if not zdata:
-        return "", []
+        return "", [], []
     raw = gzip.decompress(zdata) if zdata[:2] == b"\x1f\x8b" else zdata
 
     # NoteStoreProto.document (field 2) -> Document.note (field 3)
@@ -203,7 +249,7 @@ def decode_notestore_zdata(zdata: bytes) -> tuple[str, list[dict[str, str]]]:
             doc_bytes = val
             break
     if not doc_bytes:
-        return "", []
+        return "", [], []
 
     note_bytes = None
     for fnum, wtype, val in _parse_proto_fields(doc_bytes):
@@ -211,7 +257,7 @@ def decode_notestore_zdata(zdata: bytes) -> tuple[str, list[dict[str, str]]]:
             note_bytes = val
             break
     if not note_bytes:
-        return "", []
+        return "", [], []
 
     note_text = ""
     runs_raw: list[bytes] = []
@@ -222,21 +268,30 @@ def decode_notestore_zdata(zdata: bytes) -> tuple[str, list[dict[str, str]]]:
             runs_raw.append(val)
 
     if not note_text:
-        return "", []
+        return "", [], []
+
+    first_line = note_text.replace("\ufffc", "").splitlines()[0].strip() if note_text.strip() else ""
 
     # Apple AttributeRun.length counts UTF-16 code units (2 bytes each in utf-16-le)
     utf16_bytes = note_text.encode("utf-16-le")
     total_units = len(utf16_bytes) // 2
     cursor = 0
-    raw_highlights: list[tuple[str, str]] = []
+    raw_highlights: list[tuple[int, int, str, str]] = []  # (start, end, color, segment)
+    raw_bolds: list[tuple[int, int, str]] = []  # (start, end, segment)
 
     for run_b in runs_raw:
         run_len = 0
         emphasis_style = 0
+        font_hints = 0
+        para_style_type = -1
         custom_color: str | None = None
         for fnum, wtype, val in _parse_proto_fields(run_b):
             if fnum == 1 and wtype == 0:
                 run_len = int(val)
+            elif fnum == 2 and wtype == 2:
+                para_style_type = _parse_paragraph_style_type(val)
+            elif fnum == 5 and wtype == 0:
+                font_hints = int(val)
             elif fnum == 14 and wtype == 0:
                 emphasis_style = int(val)
             elif fnum == 10 and wtype == 2:
@@ -250,30 +305,60 @@ def decode_notestore_zdata(zdata: bytes) -> tuple[str, list[dict[str, str]]]:
             if not color_label and custom_color:
                 color_label = custom_color
 
-            if color_label:
+            is_bold = bool(font_hints & 1) and para_style_type != 0
+
+            if color_label or is_bold:
                 segment = utf16_bytes[cursor * 2 : end * 2].decode("utf-16-le", errors="replace")
                 # Remove Apple attachment object replacement char U+FFFC
                 segment = segment.replace("\ufffc", "")
                 if segment.strip():
-                    raw_highlights.append((color_label, segment))
+                    if color_label:
+                        raw_highlights.append((cursor, end, color_label, segment))
+                    if is_bold:
+                        raw_bolds.append((cursor, end, segment))
         cursor = end
 
-    # Merge contiguous highlight runs of the same color so sentences stay intact
-    merged: list[dict[str, str]] = []
-    for color, seg in raw_highlights:
-        cleaned = seg.strip()
-        if not cleaned:
-            continue
-        if merged and merged[-1]["color"] == color and not seg.startswith("\n"):
-            merged[-1]["text"] += seg
+    # Merge only truly contiguous highlight runs (exact offset adjacency + same color)
+    merged_hl: list[dict[str, Any]] = []
+    for start, end, color, seg in raw_highlights:
+        if (
+            merged_hl
+            and merged_hl[-1]["color"] == color
+            and merged_hl[-1]["_end"] == start
+            and not seg.startswith("\n")
+        ):
+            merged_hl[-1]["text"] += seg
+            merged_hl[-1]["_end"] = end
         else:
-            merged.append({"color": color, "text": cleaned})
+            merged_hl.append({"color": color, "text": seg, "_end": end})
 
-    for item in merged:
-        item["text"] = item["text"].strip()
+    highlights: list[dict[str, str]] = []
+    for item in merged_hl:
+        cleaned = item["text"].strip()
+        if cleaned:
+            highlights.append({"color": item["color"], "text": cleaned})
+
+    # Merge truly contiguous bold runs; drop note title echoes & trivial 1-char punctuation
+    merged_bold: list[dict[str, Any]] = []
+    for start, end, seg in raw_bolds:
+        if merged_bold and merged_bold[-1]["_end"] == start and not seg.startswith("\n"):
+            merged_bold[-1]["text"] += seg
+            merged_bold[-1]["_end"] = end
+        else:
+            merged_bold.append({"text": seg, "_end": end})
+
+    bolds: list[str] = []
+    seen_bold: set[str] = set()
+    for item in merged_bold:
+        cleaned = item["text"].strip()
+        if len(cleaned) < 2 or cleaned == first_line:
+            continue
+        if cleaned not in seen_bold:
+            seen_bold.add(cleaned)
+            bolds.append(cleaned)
 
     clean_body = note_text.replace("\ufffc", "").strip()
-    return clean_body, [m for m in merged if m["text"]]
+    return clean_body, highlights, bolds
 
 
 # ---------------------------------------------------------------------------
@@ -341,7 +426,7 @@ def _read_via_sqlite_snapshot() -> list[Note]:
         folder_str = str(folder or "Notes").strip()
         if not _folder_allowed(folder_str):
             continue
-        body_text, highlights = decode_notestore_zdata(zdata)
+        body_text, highlights, bolds = decode_notestore_zdata(zdata)
         title_str = str(title or "").strip()
         if not title_str and body_text:
             title_str = body_text.splitlines()[0][:60].strip()
@@ -354,6 +439,7 @@ def _read_via_sqlite_snapshot() -> list[Note]:
                 modified_at=_apple_ts_to_iso(modified_ts),
                 body=body_text,
                 highlights=highlights,
+                bolds=bolds,
             )
         )
 
@@ -493,6 +579,7 @@ def _read_via_applescript(cached_map: dict[str, Note]) -> tuple[list[Note], int,
                 modified_at=row.get("modified_at", ""),
                 body=body_text,
                 highlights=[],
+                bolds=[],
             )
         )
 
@@ -501,15 +588,182 @@ def _read_via_applescript(cached_map: dict[str, Note]) -> tuple[list[Note], int,
 
 
 # ---------------------------------------------------------------------------
+# Daily Incremental Activity Ledger (tracks exact daily added words even when
+# repeatedly appending to the same note across different days)
+# ---------------------------------------------------------------------------
+
+def _line_fingerprint(body: str) -> dict[str, list[int]]:
+    """Map sha1(stripped_line)[:12] -> [occurrence_count, word_count] for line-level diff."""
+    counts: Counter[str] = Counter()
+    words_map: dict[str, int] = {}
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        h = hashlib.sha1(line.encode("utf-8")).hexdigest()[:12]
+        counts[h] += 1
+        if h not in words_map:
+            words_map[h] = count_words(line)
+    return {h: [cnt, words_map[h]] for h, cnt in counts.items()}
+
+
+def _emphasis_signature(note: Note) -> str:
+    raw = json.dumps({"h": note.highlights, "b": note.bolds}, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+
+def _diff_added_words(prev_lines: dict[str, list[int]], curr_lines: dict[str, list[int]]) -> int:
+    """Sum word counts of newly added or modified lines (accurate even when deleting + adding on same day)."""
+    added = 0
+    for h, (cnt, wcount) in curr_lines.items():
+        prev_cnt = prev_lines.get(h, [0, 0])[0]
+        if cnt > prev_cnt:
+            added += (cnt - prev_cnt) * wcount
+    return added
+
+
+def load_daily_activity(path: Path = DAILY_ACTIVITY_PATH) -> dict[str, Any]:
+    if not path.exists():
+        return {"ledger_start_date": "", "days": {}, "note_snapshots": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("days", {})
+            data.setdefault("note_snapshots", {})
+            return data
+    except Exception:
+        pass
+    return {"ledger_start_date": "", "days": {}, "note_snapshots": {}}
+
+
+def update_daily_activity(
+    notes: list[Note],
+    today_str: str | None = None,
+    path: Path = DAILY_ACTIVITY_PATH,
+) -> dict[str, Any]:
+    """
+    Update daily added-word ledger in data/daily_activity.json.
+    - Cold start: backfills historical dates using modified_date (marked exact=False) so day-1 charts work.
+    - Ongoing syncs: computes exact line-level newly added words per note and attributes them to today_str
+      (or note's modified_date if recent), so repeated appends to the same note across days are all preserved.
+    """
+    today = today_str or datetime.now().strftime("%Y-%m-%d")
+    ledger = load_daily_activity(path)
+    days_map: dict[str, dict[str, Any]] = ledger.get("days", {})
+    snapshots: dict[str, dict[str, Any]] = ledger.get("note_snapshots", {})
+
+    is_cold_start = not ledger.get("ledger_start_date") and not snapshots
+
+    if is_cold_start:
+        ledger["ledger_start_date"] = today
+        ledger["initialized_at"] = datetime.now(timezone.utc).isoformat()
+        for n in notes:
+            day_key = n.modified_date if n.modified_date != "未知日期" else n.created_date
+            wcount = n.word_count
+            if day_key and day_key != "未知日期":
+                entry = days_map.setdefault(
+                    day_key,
+                    {"added_words": 0, "edited_notes": 0, "note_ids": [], "exact": day_key == today},
+                )
+                entry["added_words"] = int(entry.get("added_words", 0)) + wcount
+                if n.id not in entry["note_ids"]:
+                    entry["note_ids"].append(n.id)
+                    entry["edited_notes"] = len(entry["note_ids"])
+            snapshots[n.id] = {
+                "title": n.title,
+                "folder": n.folder,
+                "word_count": wcount,
+                "modified_at": n.modified_at,
+                "emphasis_sig": _emphasis_signature(n),
+                "lines": _line_fingerprint(n.body),
+            }
+    else:
+        for n in notes:
+            curr_lines = _line_fingerprint(n.body)
+            curr_sig = _emphasis_signature(n)
+            curr_wc = n.word_count
+            prev = snapshots.get(n.id)
+
+            if prev is None:
+                # Brand-new note created after ledger started
+                day_key = (
+                    n.modified_date
+                    if n.modified_date != "未知日期" and n.modified_date <= today
+                    else today
+                )
+                delta_words = curr_wc
+                changed = True
+            else:
+                prev_lines = prev.get("lines", {})
+                delta_words = _diff_added_words(prev_lines, curr_lines)
+                changed = (
+                    delta_words > 0
+                    or prev.get("modified_at") != n.modified_at
+                    or prev.get("emphasis_sig") != curr_sig
+                    or prev.get("word_count") != curr_wc
+                )
+                day_key = today
+
+            if changed:
+                entry = days_map.setdefault(
+                    day_key,
+                    {"added_words": 0, "edited_notes": 0, "note_ids": [], "exact": True},
+                )
+                entry["added_words"] = int(entry.get("added_words", 0)) + max(0, delta_words)
+                entry["exact"] = True
+                if n.id not in entry["note_ids"]:
+                    entry["note_ids"].append(n.id)
+                entry["edited_notes"] = len(entry["note_ids"])
+
+            snapshots[n.id] = {
+                "title": n.title,
+                "folder": n.folder,
+                "word_count": curr_wc,
+                "modified_at": n.modified_at,
+                "emphasis_sig": curr_sig,
+                "lines": curr_lines,
+            }
+
+    ledger["days"] = days_map
+    ledger["note_snapshots"] = snapshots
+    ledger["updated_at"] = datetime.now(timezone.utc).isoformat()
+    _atomic_write_json(path, ledger)
+    return ledger
+
+
+# ---------------------------------------------------------------------------
 # Unified Sync Entry Point (Respects User's NOTES_READ_MODE Choice)
 # ---------------------------------------------------------------------------
 
-def load_cached_notes(cache_path: Path = NOTES_CACHE_PATH) -> list[Note]:
+def _load_cache_payload(cache_path: Path = NOTES_CACHE_PATH) -> dict[str, Any]:
     if not cache_path.exists():
-        return []
+        return {}
     try:
         data = json.loads(cache_path.read_text(encoding="utf-8"))
-        notes = [Note(**item) for item in data.get("notes", [])]
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _note_from_dict(item: dict[str, Any]) -> Note:
+    return Note(
+        id=str(item.get("id", "")),
+        title=str(item.get("title", "无标题")),
+        folder=str(item.get("folder", "Notes")),
+        created_at=str(item.get("created_at", "")),
+        modified_at=str(item.get("modified_at", "")),
+        body=str(item.get("body", "")),
+        highlights=list(item.get("highlights") or []),
+        bolds=list(item.get("bolds") or []),
+    )
+
+
+def load_cached_notes(cache_path: Path = NOTES_CACHE_PATH) -> list[Note]:
+    data = _load_cache_payload(cache_path)
+    if not data:
+        return []
+    try:
+        notes = [_note_from_dict(item) for item in data.get("notes", [])]
         notes.sort(key=lambda n: n.modified_at, reverse=True)
         return notes
     except Exception:
@@ -520,66 +774,105 @@ def sync_notes(
     force: bool = False,
     mode: str | None = None,
     cache_path: Path = NOTES_CACHE_PATH,
+    max_age_seconds: int = 0,
+    activity_path: Path = DAILY_ACTIVITY_PATH,
 ) -> tuple[list[Note], dict[str, Any]]:
     """
-    Read-only sync from Apple Notes into local cache.
+    Read-only sync from Apple Notes into local cache + daily incremental word ledger.
     mode:
-      - 'sqlite': temp snapshot of NoteStore.sqlite (fast + extracts highlight colors)
+      - 'sqlite': temp snapshot of NoteStore.sqlite (fast + extracts highlight colors & bolds)
       - 'applescript': JXA read-only (no Full Disk Access needed, plain text only)
       - 'auto': sqlite if accessible, else applescript
     """
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    requested_mode = (mode or NOTES_READ_MODE or "auto").strip().lower()
-    cached_list = [] if force else load_cached_notes(cache_path)
-    cached_map: dict[str, Note] = {n.id: n for n in cached_list}
+    with _sync_lock:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    if requested_mode == "sqlite":
-        actual_mode = "sqlite"
-    elif requested_mode == "applescript":
-        actual_mode = "applescript"
-    else:
-        actual_mode = "sqlite" if sqlite_accessible() else "applescript"
+        # Optional short TTL fast-path for rapid multi-turn chat
+        if not force and max_age_seconds > 0 and cache_path.exists():
+            cached_payload = _load_cache_payload(cache_path)
+            synced_at_str = cached_payload.get("synced_at", "")
+            if synced_at_str:
+                age = (datetime.now(timezone.utc) - _parse_iso(synced_at_str)).total_seconds()
+                if 0 <= age <= max_age_seconds:
+                    notes = [_note_from_dict(item) for item in cached_payload.get("notes", [])]
+                    notes.sort(key=lambda n: n.modified_at, reverse=True)
+                    stats = {
+                        "read_mode": cached_payload.get("read_mode", "auto"),
+                        "total": len(notes),
+                        "added": 0,
+                        "updated": 0,
+                        "highlighted_notes": cached_payload.get("highlighted_notes", 0),
+                        "total_highlights": cached_payload.get("total_highlights", 0),
+                        "bold_notes": cached_payload.get("bold_notes", 0),
+                        "total_bolds": cached_payload.get("total_bolds", 0),
+                        "folders": cached_payload.get("folders", {}),
+                        "synced_at": _parse_iso(synced_at_str).astimezone().strftime("%Y-%m-%d %H:%M"),
+                        "from_cache": True,
+                    }
+                    return notes, stats
 
-    if actual_mode == "sqlite":
-        new_notes = _read_via_sqlite_snapshot()
-        old_ids = set(cached_map.keys())
-        added = sum(1 for n in new_notes if n.id not in old_ids)
-        updated = sum(
-            1
-            for n in new_notes
-            if n.id in cached_map and cached_map[n.id].modified_at != n.modified_at
-        )
-    else:
-        new_notes, added, updated = _read_via_applescript(cached_map)
+        requested_mode = (mode or NOTES_READ_MODE or "auto").strip().lower()
+        cached_list = [] if force else load_cached_notes(cache_path)
+        cached_map: dict[str, Note] = {n.id: n for n in cached_list}
 
-    folder_counts: dict[str, int] = {}
-    highlighted_notes = 0
-    total_highlights = 0
-    for n in new_notes:
-        folder_counts[n.folder] = folder_counts.get(n.folder, 0) + 1
-        if n.highlights:
-            highlighted_notes += 1
-            total_highlights += len(n.highlights)
+        if requested_mode == "sqlite":
+            actual_mode = "sqlite"
+        elif requested_mode == "applescript":
+            actual_mode = "applescript"
+        else:
+            actual_mode = "sqlite" if sqlite_accessible() else "applescript"
 
-    payload = {
-        "synced_at": datetime.now(timezone.utc).isoformat(),
-        "read_mode": actual_mode,
-        "total": len(new_notes),
-        "highlighted_notes": highlighted_notes,
-        "total_highlights": total_highlights,
-        "folders": folder_counts,
-        "notes": [asdict(n) for n in new_notes],
-    }
-    cache_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        if actual_mode == "sqlite":
+            new_notes = _read_via_sqlite_snapshot()
+            old_ids = set(cached_map.keys())
+            added = sum(1 for n in new_notes if n.id not in old_ids)
+            updated = sum(
+                1
+                for n in new_notes
+                if n.id in cached_map and cached_map[n.id].modified_at != n.modified_at
+            )
+        else:
+            new_notes, added, updated = _read_via_applescript(cached_map)
 
-    stats = {
-        "read_mode": actual_mode,
-        "total": len(new_notes),
-        "added": added,
-        "updated": updated,
-        "highlighted_notes": highlighted_notes,
-        "total_highlights": total_highlights,
-        "folders": folder_counts,
-        "synced_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-    }
-    return new_notes, stats
+        folder_counts: dict[str, int] = {}
+        highlighted_notes = 0
+        total_highlights = 0
+        bold_notes = 0
+        total_bolds = 0
+        for n in new_notes:
+            folder_counts[n.folder] = folder_counts.get(n.folder, 0) + 1
+            if n.highlights:
+                highlighted_notes += 1
+                total_highlights += len(n.highlights)
+            if n.bolds:
+                bold_notes += 1
+                total_bolds += len(n.bolds)
+
+        payload = {
+            "synced_at": datetime.now(timezone.utc).isoformat(),
+            "read_mode": actual_mode,
+            "total": len(new_notes),
+            "highlighted_notes": highlighted_notes,
+            "total_highlights": total_highlights,
+            "bold_notes": bold_notes,
+            "total_bolds": total_bolds,
+            "folders": folder_counts,
+            "notes": [asdict(n) for n in new_notes],
+        }
+        _atomic_write_json(cache_path, payload)
+        update_daily_activity(new_notes, path=activity_path)
+
+        stats = {
+            "read_mode": actual_mode,
+            "total": len(new_notes),
+            "added": added,
+            "updated": updated,
+            "highlighted_notes": highlighted_notes,
+            "total_highlights": total_highlights,
+            "bold_notes": bold_notes,
+            "total_bolds": total_bolds,
+            "folders": folder_counts,
+            "synced_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "from_cache": False,
+        }
+        return new_notes, stats

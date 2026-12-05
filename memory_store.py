@@ -5,7 +5,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
-from config import CHAT_HISTORY_PATH, DATA_DIR, MAX_CHAT_TURNS, USER_MEMORY_PATH
+from config import BOT_STATE_PATH, CHAT_HISTORY_PATH, DATA_DIR, MAX_CHAT_TURNS, USER_MEMORY_PATH
 
 _memory_lock = threading.Lock()
 
@@ -110,3 +110,36 @@ def append_user_memory(item: str, path: Path = USER_MEMORY_PATH) -> str:
         updated = f"{content}\n{entry}\n"
         path.write_text(updated, encoding="utf-8")
     return entry
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Runtime State (bridges scheduled pushes & interactive card actions)
+# ---------------------------------------------------------------------------
+
+def load_bot_state(path: Path = BOT_STATE_PATH) -> dict[str, object]:
+    with _memory_lock:
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+
+def update_bot_state(updates: dict[str, object], path: Path = BOT_STATE_PATH) -> dict[str, object]:
+    with _memory_lock:
+        state: dict[str, object] = {}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    state = loaded
+            except Exception:
+                state = {}
+        state.update(updates)
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+        return state

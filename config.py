@@ -10,15 +10,25 @@ load_dotenv(PROJECT_ROOT / ".env")
 
 DATA_DIR = PROJECT_ROOT / "data"
 LOGS_DIR = PROJECT_ROOT / "logs"
+CHARTS_DIR = DATA_DIR / "charts"
 NOTES_CACHE_PATH = DATA_DIR / "notes_cache.json"
+DAILY_ACTIVITY_PATH = DATA_DIR / "daily_activity.json"
+VECTOR_INDEX_PATH = DATA_DIR / "vector_index.json"
 RECALL_HISTORY_PATH = DATA_DIR / "recall_history.json"
+RECALL_CONFIG_PATH = DATA_DIR / "recall_config.json"
 CHAT_HISTORY_PATH = DATA_DIR / "chat_history.json"
 USER_MEMORY_PATH = DATA_DIR / "user_memory.md"
+BOT_STATE_PATH = DATA_DIR / "bot_state.json"
 
 # LLM config (DeepSeek official API by default; compatible with any OpenAI-format API)
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://api.deepseek.com").strip()
 LLM_MODEL = os.getenv("LLM_MODEL", "deepseek-chat").strip()
+
+# Optional Embedding API config (e.g., SiliconFlow free BAAI/bge-m3; falls back to local BM25 when unset)
+EMBEDDING_API_KEY = os.getenv("EMBEDDING_API_KEY", "").strip()
+EMBEDDING_BASE_URL = os.getenv("EMBEDDING_BASE_URL", "https://api.siliconflow.cn/v1").strip()
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3").strip()
 
 # Feishu Bot config (Long-connection WebSocket, no public IP required)
 FEISHU_APP_ID = os.getenv("FEISHU_APP_ID", "").strip()
@@ -45,5 +55,7 @@ NOTES_EXCLUDE_FOLDERS = _parse_csv(
 # Proactive recall, summary & local memory defaults
 RECALL_COUNT = int(os.getenv("RECALL_COUNT", "1"))
 RECALL_MIN_AGE_DAYS = int(os.getenv("RECALL_MIN_AGE_DAYS", "3"))
+RECALL_COOLDOWN_DAYS = int(os.getenv("RECALL_COOLDOWN_DAYS", "14"))
 WEEKLY_SUMMARY_DAYS = int(os.getenv("WEEKLY_SUMMARY_DAYS", "7"))
 MAX_CHAT_TURNS = int(os.getenv("MAX_CHAT_TURNS", "10"))
+SYNC_CACHE_TTL_SECONDS = int(os.getenv("SYNC_CACHE_TTL_SECONDS", "30"))
