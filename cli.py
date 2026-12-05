@@ -4,11 +4,12 @@ import argparse
 
 from agent import handle_user_message, run_periodic_summary, run_proactive_recall
 from config import RECALL_COUNT, WEEKLY_SUMMARY_DAYS
+from memory_store import load_user_memory
 from notes_reader import sync_notes
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Apple Notes Agent local CLI")
+    parser = argparse.ArgumentParser(description="Apple Notes Cognitive Agent CLI (v2)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_sync = sub.add_parser("sync", help="Read-only sync from Apple Notes into local cache")
@@ -28,8 +29,11 @@ def main() -> int:
     p_sum.add_argument("--days", type=int, default=WEEKLY_SUMMARY_DAYS)
     p_sum.add_argument("--folder", type=str, default=None)
 
-    p_ask = sub.add_parser("ask", help="Test natural-language IM query locally")
+    p_ask = sub.add_parser("ask", help="Ask any free-form question locally (uses local chat memory)")
     p_ask.add_argument("query", nargs="+", help="Your question in natural language")
+
+    sub.add_parser("chat", help="Interactive multi-turn chat in terminal")
+    sub.add_parser("memory", help="Show local long-term user_memory.md")
 
     args = parser.parse_args()
 
@@ -54,10 +58,33 @@ def main() -> int:
         print(f"\n=== {title} ===\n\n{body}\n")
         return 0
 
+    if args.cmd == "memory":
+        print("\n" + load_user_memory() + "\n")
+        return 0
+
     if args.cmd == "ask":
         query_text = " ".join(args.query)
-        title, body, _ = handle_user_message(query_text)
-        print(f"\n=== {title} ===\n\n{body}\n")
+        reply = handle_user_message(query_text, chat_id="cli")
+        if reply.title:
+            print(f"\n=== {reply.title} ===\n")
+        print(reply.body + "\n")
+        return 0
+
+    if args.cmd == "chat":
+        print("🧠 苹果备忘录认知搭子（终端多轮对话，输入 exit 退出，输入 新对话 清空上下文）\n")
+        while True:
+            try:
+                user_in = input("你 > ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not user_in:
+                continue
+            if user_in.lower() in ("exit", "quit", "q"):
+                break
+            reply = handle_user_message(user_in, chat_id="cli")
+            header = f"\n[{reply.title}]\n" if reply.title else "\n"
+            print(f"{header}{reply.body}\n")
         return 0
 
     return 0

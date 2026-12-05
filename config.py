@@ -12,6 +12,8 @@ DATA_DIR = PROJECT_ROOT / "data"
 LOGS_DIR = PROJECT_ROOT / "logs"
 NOTES_CACHE_PATH = DATA_DIR / "notes_cache.json"
 RECALL_HISTORY_PATH = DATA_DIR / "recall_history.json"
+CHAT_HISTORY_PATH = DATA_DIR / "chat_history.json"
+USER_MEMORY_PATH = DATA_DIR / "user_memory.md"
 
 # LLM config (DeepSeek official API by default; compatible with any OpenAI-format API)
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
@@ -40,7 +42,8 @@ NOTES_EXCLUDE_FOLDERS = _parse_csv(
     os.getenv("NOTES_EXCLUDE_FOLDERS", "Recently Deleted,最近删除")
 )
 
-# Proactive recall & summary defaults
+# Proactive recall, summary & local memory defaults
 RECALL_COUNT = int(os.getenv("RECALL_COUNT", "1"))
 RECALL_MIN_AGE_DAYS = int(os.getenv("RECALL_MIN_AGE_DAYS", "3"))
 WEEKLY_SUMMARY_DAYS = int(os.getenv("WEEKLY_SUMMARY_DAYS", "7"))
+MAX_CHAT_TURNS = int(os.getenv("MAX_CHAT_TURNS", "10"))

@@ -51,7 +51,6 @@ def _get_api_client() -> lark.Client:
 
 
 def _build_card_content(title: str, markdown_body: str, color: str = "blue") -> str:
-    # Feishu classic interactive card — crisp colored header + full markdown rendering on iOS & Mac
     card = {
         "config": {"wide_screen_mode": True},
         "header": {
@@ -91,7 +90,7 @@ def reply_text(message_id: str, text: str) -> None:
         .request_body(
             ReplyMessageRequestBody.builder()
             .msg_type("text")
-            .content(json.dumps({"text": text}, ensure_ascii=False))
+            .content(json.dumps({"text": text[:15000]}, ensure_ascii=False))
             .build()
         )
         .build()
@@ -127,9 +126,12 @@ def _worker_loop() -> None:
     while True:
         message_id, chat_id, text = _task_queue.get()
         try:
-            logger.info("Handling query: %s", text[:80])
-            title, body, color = handle_user_message(text)
-            reply_card(message_id, title, body, color)
+            logger.info("Handling query (chat=%s): %s", chat_id[:12], text[:80])
+            reply = handle_user_message(text, chat_id=chat_id or "default")
+            if reply.mode == "card":
+                reply_card(message_id, reply.title, reply.body, reply.color)
+            else:
+                reply_text(message_id, reply.body)
         except Exception as exc:  # noqa: BLE001
             logger.exception("Failed handling msg=%s chat=%s", message_id, chat_id)
             reply_text(message_id, f"⚠️ 处理出错：{exc}")
@@ -158,7 +160,7 @@ def _on_message_receive(data: P2ImMessageReceiveV1) -> None:
         logger.info("Incoming message from open_id=%s", sender_open_id)
 
     if msg.message_type != "text":
-        reply_text(message_id, "目前请直接发文字提问，或发「回忆」「帮我回忆这一周」「帮助」。")
+        reply_text(message_id, "目前请直接发文字提问，或发「回忆」「周报」「看记忆」「帮助」。")
         return
 
     try:
@@ -190,7 +192,7 @@ def main() -> None:
         event_handler=event_handler,
         log_level=lark.LogLevel.INFO,
     )
-    logger.info("Starting Apple Notes Agent via Feishu Long-Connection WebSocket...")
+    logger.info("Starting Apple Notes Cognitive Agent v2 via Feishu Long-Connection WebSocket...")
     ws_client.start()
 
 
